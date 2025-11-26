@@ -17,6 +17,13 @@ Description descriptions[] = {
     {"grep", "grep: Searches for text/patterns within files."},
     {"man", "man: Displays the manual for a command."},
     
+    // Shell Operators
+    {"|", "| (pipe): Redirects the output of one command to the input of another."},
+    {"<", "< (input redirection): Reads input for a command from a file."},
+    {">", "> (output redirection): Writes the output of a command to a file, overwriting it."},
+    {">>", ">> (append redirection): Appends the output of a command to a file."},
+    {"2>", "2> (error redirection): Redirects the standard error of a command to a file."},
+
     // Flags
     {"-a", "-a (flag): 'All', e.g., ls -a (shows hidden files)."},
     {"-l", "-l (flag): 'Long format', e.g., ls -l."},
