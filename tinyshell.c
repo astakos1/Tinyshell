@@ -1,7 +1,16 @@
 /**
  * @file tinyshell.c
- * @brief A simple Unix shell implementation in C with support for pipes and I/O redirection.
+ * @brief A simple UNIX shell with support for pipelines and I/O redirection.
+ * @version 3.0
+ * @date 2023-10-27
+ *
+ * This shell provides a basic command-line interface. It supports executing
+ * external commands, chaining commands with pipes (`|`), and redirecting
+ * standard input, output, and error streams (`<`, `>`, `>>`, `2>`, `2>>`).
+ * The parser is manually implemented to robustly handle quoted arguments
+ * and redirection operators, even without spaces.
  */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,445 +18,377 @@
 #include <sys/wait.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <fcntl.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <ctype.h>
+#include <limits.h>
 
 #include "explanations.h"
 
+/**
+ * @var extern char** environ
+ * @brief The system's environment variables, accessible to the shell.
+ */
 extern char **environ;
 
-/** @def MAX_LINE_LEN
- * @brief Maximum length for the input line. */
-#define MAX_LINE_LEN 1024
-/** @def MAX_ARGS
- * @brief Maximum number of arguments for a single command. */
-#define MAX_ARGS 64
-/** @def MAX_COMMANDS
- * @brief Maximum number of commands in a pipeline. */
-#define MAX_COMMANDS 16
-/** @def CMD_NOT_FOUND
- * @brief Exit code for a command that is not found. */
-#define CMD_NOT_FOUND 127
-/** @def PIPE_READ
- * @brief Index for the read end of a pipe. */
-#define PIPE_READ 0
-/** @def PIPE_WRITE
- * @brief Index for the write end of a pipe. */
-#define PIPE_WRITE 1
+// --- Constants ---
+#define MAX_LINE_LEN 1024 ///< Maximum length of a command line.
+#define MAX_CMDS 10       ///< Maximum number of commands in a single pipeline.
 
 /**
- * @brief Structure to hold a single command with its arguments and redirections.
+ * @struct Command
+ * @brief Represents a single parsed command, its arguments, and I/O settings.
+ *
+ * This structure holds all information required to execute one stage of a
+ * command pipeline. It uses a dynamically sized argument vector.
  */
 typedef struct {
-    char* args[MAX_ARGS];   /**< Array of arguments for the command. */
-    char* input_file;       /**< Filename for input redirection (<). */
-    char* output_file;      /**< Filename for output redirection (> or >>). */
-    char* error_file;       /**< Filename for error redirection (2>). */
-    int append_mode;        /**< Flag to indicate if output should be appended (1 for >>, 0 for >). */
+    char** argv;      /**< Dynamically allocated, NULL-terminated argument vector. */
+    int argc;         /**< Number of arguments in argv. */
+    int capacity;     /**< Current allocated capacity of the argv array. */
+    char* inputFile;  /**< Path for input redirection (`<`). NULL if not used. */
+    char* outputFile; /**< Path for output redirection (`>` or `>>`). NULL if not used. */
+    char* errorFile;  /**< Path for stderr redirection (`2>` or `2>>`). NULL if not used. */
+    int is_append;    /**< Flag for append mode. 1 for `>>` or `2>>`, 0 otherwise. */
 } Command;
 
-/**
- * @brief Structure to hold an entire pipeline, which is an array of commands.
- */
-typedef struct {
-    Command commands[MAX_COMMANDS]; /**< Array of commands in the pipeline. */
-    int num_commands;               /**< The number of commands in the pipeline. */
-} Pipeline;
+// --- Function Prototypes ---
+void initCommand(Command* cmd);
+void addArgument(Command* cmd, const char* arg_start, int len);
+void freeCommand(Command* cmd);
+void parseCommand(char* str, Command* cmd);
+void printExplanations(Command* cmd);
+int handleRedirection(Command* cmd);
+int executePipeline(Command commands[], int num_commands);
+char* findExecutable(const char* cmd);
 
 /**
- * @brief Searches the PATH environment variable to find the absolute path of an executable command.
- * @param cmd The command name to search for.
- * @param fullpath A buffer to store the resulting full path of the executable.
- * @param path_max The maximum size of the fullpath buffer.
- * @return 1 if the executable is found and is executable, 0 otherwise.
+ * @brief The main function and entry point of the shell.
+ *
+ * This function runs the main loop of the shell, which includes:
+ * 1. Displaying a prompt (in interactive mode).
+ * 2. Reading a line of input.
+ * 3. Parsing the line into a pipeline of commands.
+ * 4. Executing built-in commands (`exit`, `cd`) or external pipelines.
+ * 5. Freeing allocated memory before the next loop.
+ * @return EXIT_SUCCESS on successful exit.
  */
-int findExecutablePath(const char* cmd, char* fullpath, size_t path_max) {
-    if (strchr(cmd, '/') != NULL) {
-        if (access(cmd, X_OK) == 0) {
-            strncpy(fullpath, cmd, path_max);
-            fullpath[path_max - 1] = '\0';
-            return 1;
+int main(void) {
+    char line[MAX_LINE_LEN];
+    int is_interactive = isatty(STDIN_FILENO);
+
+    while (1) {
+        if (is_interactive) {
+            printf("tinyshell> ");
+            fflush(stdout);
         }
-        return 0;
-    }
 
-    char* path_env = getenv("PATH");
-    if (path_env == NULL) {
-        return 0;
-    }
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            if (is_interactive) printf("\n");
+            break;
+        }
 
-    char* path_copy = strdup(path_env);
-    if (path_copy == NULL) {
-        perror("tinyshell_c: strdup");
-        return 0;
-    }
+        Command commands[MAX_CMDS];
+        int num_commands = 0;
+        char* next_cmd = line;
+        char* command_str;
 
-    char* dir = strtok(path_copy, ":");
-    while (dir != NULL) {
-        if (snprintf(fullpath, path_max, "%s/%s", dir, cmd) < path_max) {
-            if (access(fullpath, X_OK) == 0) {
-                free(path_copy);
-                return 1;
+        while ((command_str = strsep(&next_cmd, "|")) != NULL && num_commands < MAX_CMDS) {
+            initCommand(&commands[num_commands]);
+            parseCommand(command_str, &commands[num_commands]);
+            
+            if (commands[num_commands].argc > 0 || commands[num_commands].inputFile || commands[num_commands].outputFile || commands[num_commands].errorFile) {
+                if (is_interactive && commands[num_commands].argc > 0) {
+                    printExplanations(&commands[num_commands]);
+                }
+                num_commands++;
+            } else {
+                freeCommand(&commands[num_commands]);
             }
         }
-        dir = strtok(NULL, ":");
-    }
 
-    free(path_copy);
+        if (num_commands == 0) continue;
+
+        if (num_commands == 1 && commands[0].argc > 0) {
+            if (strcmp(commands[0].argv[0], "exit") == 0) {
+                for (int i = 0; i < num_commands; i++) freeCommand(&commands[i]);
+                break;
+            }
+            if (strcmp(commands[0].argv[0], "cd") == 0) {
+                const char* target_dir = commands[0].argc > 1 ? commands[0].argv[1] : getenv("HOME");
+                if (chdir(target_dir) != 0) {
+                    perror("tinyshell: cd");
+                }
+                for (int i = 0; i < num_commands; i++) freeCommand(&commands[i]);
+                continue;
+            }
+        }
+
+        executePipeline(commands, num_commands);
+
+        for (int i = 0; i < num_commands; i++) {
+            freeCommand(&commands[i]);
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+/**
+ * @brief Initializes a Command struct with default values and allocates memory.
+ * @param cmd A pointer to the Command struct to initialize.
+ */
+void initCommand(Command* cmd) {
+    cmd->argv = malloc(8 * sizeof(char*));
+    cmd->argv[0] = NULL;
+    cmd->argc = 0;
+    cmd->capacity = 8;
+    cmd->inputFile = NULL;
+    cmd->outputFile = NULL;
+    cmd->errorFile = NULL;
+    cmd->is_append = 0;
+}
+
+/**
+ * @brief Adds an argument to a command's argument vector.
+ *
+ * This function dynamically resizes the argument vector if its capacity is
+ * exceeded. It duplicates the provided argument string into new memory.
+ * @param cmd The command to which the argument will be added.
+ * @param arg_start A pointer to the beginning of the argument string.
+ * @param len The length of the argument string.
+ */
+void addArgument(Command* cmd, const char* arg_start, int len) {
+    if (cmd->argc + 1 >= cmd->capacity) {
+        cmd->capacity *= 2;
+        cmd->argv = realloc(cmd->argv, cmd->capacity * sizeof(char*));
+    }
+    cmd->argv[cmd->argc++] = strndup(arg_start, len);
+    cmd->argv[cmd->argc] = NULL;
+}
+
+/**
+ * @brief Frees all dynamically allocated memory within a Command struct.
+ * @param cmd A pointer to the Command struct to be freed.
+ */
+void freeCommand(Command* cmd) {
+    if (!cmd) return;
+    for (int i = 0; i < cmd->argc; i++) {
+        free(cmd->argv[i]);
+    }
+    free(cmd->argv);
+    free(cmd->inputFile);
+    free(cmd->outputFile);
+    free(cmd->errorFile);
+}
+
+/**
+ * @brief A robust, manual parser for a single command string.
+ *
+ * This function iterates character-by-character through the input string to
+ * identify arguments and redirection operators. It correctly handles quoted
+ * strings and operators that are not space-separated (e.g., `ls>out.txt`).
+ * @param str The raw command string to be parsed.
+ * @param cmd A pointer to the Command struct to populate with parsed data.
+ */
+void parseCommand(char* str, Command* cmd) {
+    char* p = str;
+    while (*p) {
+        while (*p && isspace(*p)) p++;
+        if (*p == '\0') break;
+
+        char* start = p;
+        if (strncmp(p, "2>>", 3) == 0) {
+            p += 3; while (*p && isspace(*p)) p++; start = p;
+            while (*p && !isspace(*p)) p++;
+            cmd->errorFile = strndup(start, p - start); cmd->is_append = 1;
+        } else if (strncmp(p, "2>", 2) == 0) {
+            p += 2; while (*p && isspace(*p)) p++; start = p;
+            while (*p && !isspace(*p)) p++;
+            cmd->errorFile = strndup(start, p - start);
+        } else if (strncmp(p, ">>", 2) == 0) {
+            p += 2; while (*p && isspace(*p)) p++; start = p;
+            while (*p && !isspace(*p)) p++;
+            cmd->outputFile = strndup(start, p - start); cmd->is_append = 1;
+        } else if (*p == '>') {
+            p++; while (*p && isspace(*p)) p++; start = p;
+            while (*p && !isspace(*p)) p++;
+            cmd->outputFile = strndup(start, p - start);
+        } else if (*p == '<') {
+            p++; while (*p && isspace(*p)) p++; start = p;
+            while (*p && !isspace(*p)) p++;
+            cmd->inputFile = strndup(start, p - start);
+        } else {
+            char quote = 0;
+            if (*p == '\'' || *p == '"') {
+                quote = *p++;
+                start = p;
+                while (*p && *p != quote) p++;
+                addArgument(cmd, start, p - start);
+                if (*p) p++;
+            } else {
+                start = p;
+                while (*p && !isspace(*p) && !strchr("|<>", *p)) p++;
+                addArgument(cmd, start, p - start);
+            }
+        }
+    }
+}
+
+/**
+ * @brief Prints explanations for the command and its arguments.
+ *
+ * This function is called only in interactive mode. It iterates through the
+ * parsed arguments and prints any matching explanations from the global
+ * `descriptions` array.
+ * @param cmd The parsed command containing the arguments to explain.
+ */
+void printExplanations(Command* cmd) {
+    printf("--- Command/Flag Explanation ---\n");
+    for (int i = 0; i < cmd->argc; i++) {
+        int found = 0;
+        for (int j = 0; j < num_descriptions; j++) {
+            if (strcmp(cmd->argv[i], descriptions[j].key) == 0) {
+                printf("  %s: %s\n", descriptions[j].key, descriptions[j].value);
+                found = 1;
+                break;
+            }
+        }
+        if (!found && i == 0) {
+            printf("  (No explanation available for '%s')\n", cmd->argv[0]);
+        }
+    }
+    printf("--------------------------------\n");
+}
+
+
+/**
+ * @brief Sets up I/O redirections for a command within a child process.
+ *
+ * This function is called after forking. It checks the command's redirection
+ * fields and uses `dup2` to replace the standard file descriptors.
+ * @param cmd The command for which to set up redirection.
+ * @return 0 on success, -1 on failure.
+ */
+int handleRedirection(Command* cmd) {
+    int fd;
+    if (cmd->inputFile) {
+        fd = open(cmd->inputFile, O_RDONLY);
+        if (fd < 0 || dup2(fd, STDIN_FILENO) < 0) {
+            perror("tinyshell: input redirection");
+            if (fd >= 0) close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+    if (cmd->outputFile) {
+        int flags = O_WRONLY | O_CREAT | (cmd->is_append ? O_APPEND : O_TRUNC);
+        fd = open(cmd->outputFile, flags, 0644);
+        if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0) {
+            perror("tinyshell: output redirection");
+            if (fd >= 0) close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+    if (cmd->errorFile) {
+        int flags = O_WRONLY | O_CREAT | (cmd->is_append ? O_APPEND : O_TRUNC);
+        fd = open(cmd->errorFile, flags, 0644);
+        if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) {
+            perror("tinyshell: error redirection");
+            if (fd >= 0) close(fd);
+            return -1;
+        }
+        close(fd);
+    }
     return 0;
 }
 
 /**
- * @brief Initializes a Command structure by setting all its pointers to NULL and flags to 0.
- * @param cmd A pointer to the Command structure to initialize.
- * @return Void.
+ * @brief Executes a pipeline of one or more commands.
+ *
+ * This function creates pipes, forks a child process for each command,
+ * connects the pipes between them, and waits for all children to complete.
+ * @param commands An array of Command structs representing the pipeline.
+ * @param num_commands The number of commands in the pipeline.
+ * @return Always returns 1 to continue the main shell loop.
  */
-void initCommand(Command* cmd) {
-    for (int i = 0; i < MAX_ARGS; i++) {
-        cmd->args[i] = NULL;
-    }
-    cmd->input_file = NULL;
-    cmd->output_file = NULL;
-    cmd->error_file = NULL;
-    cmd->append_mode = 0;
-}
+int executePipeline(Command commands[], int num_commands) {
+    if (num_commands == 0) return 1;
 
-/**
- * @brief Parses a segment of tokens to populate a single Command structure.
- * It identifies arguments and redirection operators (<, >, >>, 2>).
- * @param tokens An array of string tokens representing the full command line.
- * @param start The starting index in the tokens array for this command.
- * @param end The ending index (exclusive) in the tokens array for this command.
- * @param cmd A pointer to the Command structure to populate.
- */
-void parseCommand(char** tokens, int start, int end, Command* cmd) {
-    initCommand(cmd);
-    int arg_idx = 0;
+    int num_pipes = num_commands - 1;
+    int pipe_fds[2 * num_pipes];
 
-    for (int i = start; i < end; i++) {
-        if (tokens[i] == NULL) break;
-
-        if (strcmp(tokens[i], "<") == 0) {
-            // Input redirection
-            if (i + 1 < end && tokens[i + 1] != NULL) {
-                cmd->input_file = tokens[i + 1];
-                i++; // Skip filename
-            }
-        } else if (strcmp(tokens[i], ">") == 0) {
-            // Output redirection
-            if (i + 1 < end && tokens[i + 1] != NULL) {
-                cmd->output_file = tokens[i + 1];
-                cmd->append_mode = 0;
-                i++; // Skip filename
-            }
-        } else if (strcmp(tokens[i], ">>") == 0) {
-            // Append redirection
-            if (i + 1 < end && tokens[i + 1] != NULL) {
-                cmd->output_file = tokens[i + 1];
-                cmd->append_mode = 1;
-                i++; // Skip filename
-            }
-        } else if (strcmp(tokens[i], "2>") == 0) {
-            // Error redirection
-            if (i + 1 < end && tokens[i + 1] != NULL) {
-                cmd->error_file = tokens[i + 1];
-                i++; // Skip filename
-            }
-        } else {
-            // Regular argument
-            if (arg_idx < MAX_ARGS - 1) {
-                cmd->args[arg_idx++] = tokens[i];
-            }
-        }
-    }
-    cmd->args[arg_idx] = NULL;
-}
-
-/**
- * @brief Parses an entire input line into a Pipeline structure.
- * It first tokenizes the line by spaces, then splits the tokens into individual commands based on the pipe '|' character.
- * @param line The raw input line from the user.
- * @param pipeline A pointer to the Pipeline structure to be filled.
- */
-void parsePipeline(char* line, Pipeline* pipeline) {
-    pipeline->num_commands = 0;
-
-    // Tokenize the entire line
-    char* tokens[MAX_ARGS];
-    int token_count = 0;
-    char* token = strtok(line, " \t\n\r");
-
-    while (token != NULL && token_count < MAX_ARGS - 1) {
-        tokens[token_count++] = token;
-        token = strtok(NULL, " \t\n\r");
-    }
-    tokens[token_count] = NULL;
-
-    // Find pipe positions and split into commands
-    int cmd_start = 0;
-    for (int i = 0; i <= token_count; i++) {
-        if (i == token_count || (tokens[i] != NULL && strcmp(tokens[i], "|") == 0)) {
-            if (i > cmd_start && pipeline->num_commands < MAX_COMMANDS) {
-                parseCommand(tokens, cmd_start, i, &pipeline->commands[pipeline->num_commands]);
-                pipeline->num_commands++;
-            }
-            cmd_start = i + 1;
-        }
-    }
-}
-
-/**
- * @brief Sets up file descriptor redirections (input, output, error) for a given command.
- * This function is called from within a child process before execve.
- * @param cmd A pointer to the Command whose redirections need to be set up.
- */
-void setupRedirections(Command* cmd) {
-    if (cmd->input_file != NULL) {
-        int fd = open(cmd->input_file, O_RDONLY);
-        if (fd < 0) {
-            perror("tinyshell_c: open input");
-            exit(1);
-        }
-        dup2(fd, STDIN_FILENO);
-        close(fd);
-    }
-
-    if (cmd->output_file != NULL) {
-        int flags = O_WRONLY | O_CREAT | (cmd->append_mode ? O_APPEND : O_TRUNC);
-        int fd = open(cmd->output_file, flags, 0644);
-        if (fd < 0) {
-            perror("tinyshell_c: open output");
-            exit(1);
-        }
-        dup2(fd, STDOUT_FILENO);
-        close(fd);
-    }
-
-    if (cmd->error_file != NULL) {
-        int fd = open(cmd->error_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
-            perror("tinyshell_c: open error");
-            exit(1);
-        }
-        dup2(fd, STDERR_FILENO);
-        close(fd);
-    }
-}
-
-
-
-/**
- * @brief Manages the execution of a complete pipeline.
- * It handles built-in commands, creates pipes, forks child processes, and waits for them to complete.
- * @param pipeline A pointer to the Pipeline structure to be executed.
- * @return 0 to signal the shell to exit, 1 to continue.
- */
-int executePipeline(Pipeline* pipeline) {
-    if (pipeline->num_commands == 0) {
-        return 1;
-    }
-
-    // Handle built-in commands (only if single command, no pipes)
-    if (pipeline->num_commands == 1) {
-        Command* cmd = &pipeline->commands[0];
-
-        if (cmd->args[0] == NULL) {
-            // Check if there are any redirections with no command
-            // This handles cases like "> output.txt" or "< input.txt"
-            if (cmd->input_file != NULL || cmd->output_file != NULL || cmd->error_file != NULL) {
-                // Create/truncate the output file if specified
-                if (cmd->output_file != NULL) {
-                    int flags = O_WRONLY | O_CREAT | (cmd->append_mode ? O_APPEND : O_TRUNC);
-                    int fd = open(cmd->output_file, flags, 0644);
-                    if (fd < 0) {
-                        perror("tinyshell_c: open");
-                    } else {
-                        close(fd);
-                    }
-                }
-            }
-            return 1;
-        }
-
-        if (strcmp(cmd->args[0], "exit") == 0) {
-            printf("Exiting tinyshell (C version).\n");
-            return 0;
-        }
-
-        if (strcmp(cmd->args[0], "cd") == 0) {
-            const char* target_dir = cmd->args[1];
-            if (target_dir == NULL || strcmp(target_dir, "~") == 0) {
-                target_dir = getenv("HOME");
-                if (target_dir == NULL) {
-                    fprintf(stderr, "tinyshell_c: cd: HOME not set\n");
-                    return 1;
-                }
-            }
-            if (chdir(target_dir) != 0) {
-                perror("tinyshell_c: cd");
-            }
+    for (int i = 0; i < num_pipes; i++) {
+        if (pipe(pipe_fds + i * 2) < 0) {
+            perror("tinyshell: pipe");
             return 1;
         }
     }
 
-    // Create pipes for pipeline (n-1 pipes for n commands)
-    int pipes[MAX_COMMANDS - 1][2];
-    for (int i = 0; i < pipeline->num_commands - 1; i++) {
-        if (pipe(pipes[i]) < 0) {
-            perror("tinyshell_c: pipe");
-            return 1;
-        }
-    }
-
-    // Fork and execute each command
-    pid_t pids[MAX_COMMANDS];
-    for (int i = 0; i < pipeline->num_commands; i++) {
-        pids[i] = fork();
-
-        if (pids[i] < 0) {
-            perror("tinyshell_c: fork");
+    for (int i = 0; i < num_commands; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("tinyshell: fork");
             return 1;
         }
 
-        if (pids[i] == 0) {
-            // Child process
+        if (pid == 0) { // --- Child Process ---
+            if (i > 0) dup2(pipe_fds[(i - 1) * 2], STDIN_FILENO);
+            if (i < num_commands - 1) dup2(pipe_fds[i * 2 + 1], STDOUT_FILENO);
             
-            // Setup input from previous pipe (if not first command)
-            if (i > 0) {
-                dup2(pipes[i - 1][PIPE_READ], STDIN_FILENO);
+            for (int j = 0; j < 2 * num_pipes; j++) close(pipe_fds[j]);
+
+            if (handleRedirection(&commands[i]) != 0) exit(EXIT_FAILURE);
+
+            if (commands[i].argc == 0) {
+                exit(EXIT_SUCCESS);
             }
 
-            // Setup output to next pipe (if not last command)
-            if (i < pipeline->num_commands - 1) {
-                dup2(pipes[i][PIPE_WRITE], STDOUT_FILENO);
+            char* exec_path = findExecutable(commands[i].argv[0]);
+            if (!exec_path) {
+                fprintf(stderr, "tinyshell: %s: command not found\n", commands[i].argv[0]);
+                exit(127);
             }
-
-            // Close all pipe file descriptors in child
-            for (int j = 0; j < pipeline->num_commands - 1; j++) {
-                close(pipes[j][PIPE_READ]);
-                close(pipes[j][PIPE_WRITE]);
-            }
-
-            // Now apply file redirections (these override pipe redirections)
-            setupRedirections(&pipeline->commands[i]);
-
-            // Execute the command
-            char fullpath[MAX_LINE_LEN];
-            if (findExecutablePath(pipeline->commands[i].args[0], fullpath, sizeof(fullpath))) {
-                execve(fullpath, pipeline->commands[i].args, environ);
-                perror("tinyshell_c: execve");
-                exit(CMD_NOT_FOUND);
-            } else {
-                fprintf(stderr, "tinyshell_c: %s: command not found\n", pipeline->commands[i].args[0]);
-                exit(CMD_NOT_FOUND);
-            }
+            execve(exec_path, commands[i].argv, environ);
+            perror("tinyshell: execve");
+            free(exec_path);
+            exit(EXIT_FAILURE);
         }
     }
 
-    // Parent: close all pipe file descriptors
-    for (int i = 0; i < pipeline->num_commands - 1; i++) {
-        close(pipes[i][PIPE_READ]);
-        close(pipes[i][PIPE_WRITE]);
-    }
-
-    // Wait for all children
-    for (int i = 0; i < pipeline->num_commands; i++) {
-        int status;
-        if (waitpid(pids[i], &status, 0) == -1) {
-            perror("tinyshell_c: waitpid");
-        } else {
-            // Only report errors for the last command in pipeline
-            if (i == pipeline->num_commands - 1) {
-                if (WIFEXITED(status)) {
-                    if (WEXITSTATUS(status) != 0) {
-                        fprintf(stderr, "-> Process exited with error code: %d\n", WEXITSTATUS(status));
-                    }
-                } else if (WIFSIGNALED(status)) {
-                    fprintf(stderr, "-> Process terminated by signal: %d\n", WTERMSIG(status));
-                }
-            }
-        }
-    }
+    for (int i = 0; i < 2 * num_pipes; i++) close(pipe_fds[i]);
+    for (int i = 0; i < num_commands; i++) wait(NULL);
 
     return 1;
 }
 
 /**
- * @brief Prints explanations for all commands and their arguments in a pipeline.
- * It iterates through all commands in the pipeline and looks up each argument in the descriptions array.
- * @param pipeline A pointer to the pipeline containing the commands to be explained.
+ * @brief Searches the PATH environment variable for an executable command.
+ * @param cmd The name of the command to find (e.g., "ls").
+ * @return A dynamically allocated string with the full path, or NULL if not found.
+ *         The caller is responsible for freeing the returned string.
  */
-void printExplanation(Pipeline* pipeline) {
-    printf("--- Command/Flag Explanation ---\n");
-    int overall_found = 0;
-
-    for (int cmd_idx = 0; cmd_idx < pipeline->num_commands; cmd_idx++) {
-        Command* cmd = &pipeline->commands[cmd_idx];
-        int i = 0;
-
-        while (cmd->args[i] != NULL) {
-            for (int j = 0; j < num_descriptions; j++) {
-                if (strcmp(cmd->args[i], descriptions[j].key) == 0) {
-                    printf("  %s\n", descriptions[j].value);
-                    overall_found = 1;
-                    break;
-                }
-            }
-            i++;
-        }
+char* findExecutable(const char* cmd) {
+    if (!cmd || cmd[0] == '\0') return NULL;
+    if (strchr(cmd, '/')) {
+        return access(cmd, X_OK) == 0 ? strdup(cmd) : NULL;
     }
+    char* path_env = getenv("PATH");
+    if (!path_env) return NULL;
+    char* path_copy = strdup(path_env);
+    if (!path_copy) return NULL;
 
-    if (!overall_found && pipeline->num_commands > 0 && pipeline->commands[0].args[0] != NULL) {
-        printf("  (No available eplanation for '%s')\n", pipeline->commands[0].args[0]);
+    char* saveptr;
+    char* dir = strtok_r(path_copy, ":", &saveptr);
+    while (dir) {
+        char full_path[PATH_MAX];
+        snprintf(full_path, sizeof(full_path), "%s/%s", dir, cmd);
+        if (access(full_path, X_OK) == 0) {
+            free(path_copy);
+            return strdup(full_path);
+        }
+        dir = strtok_r(NULL, ":", &saveptr);
     }
-    printf("----------------------------------------------\n");
-}
-
-/**
- * @brief The main function and entry point for the shell.
- * It runs a loop that reads user input, parses it, prints explanations, and executes the commands.
- * @param argc The number of command-line arguments.
- * @param argv The array of command-line arguments.
- * @return EXIT_SUCCESS upon successful termination.
- */
-int main(int argc, char *argv[]) {
-    (void)argc;
-    (void)argv;
-
-    char line[MAX_LINE_LEN];
-    char cwd[MAX_LINE_LEN];
-    int should_run = 1;
-
-    while (should_run) {
-        if (getcwd(cwd, sizeof(cwd)) != NULL) {
-            printf("tinyshell_c '%s'> ", cwd);
-        } else {
-            perror("tinyshell_c: getcwd");
-            printf("tinyshell_c> ");
-        }
-        fflush(stdout);
-
-        if (fgets(line, MAX_LINE_LEN, stdin) == NULL) {
-            printf("\n[EOF received, exiting...]\n");
-            break;
-        }
-
-        if (strlen(line) <= 1) {
-            continue;
-        }
-
-        // Parse the pipeline
-        Pipeline pipeline;
-        parsePipeline(line, &pipeline);
-
-        if (pipeline.num_commands > 0) {
-            // Print explanation
-            printExplanation(&pipeline);
-
-            // Execute pipeline
-            should_run = executePipeline(&pipeline);
-        }
-    }
-
-    return EXIT_SUCCESS;
+    free(path_copy);
+    return NULL;
 }
