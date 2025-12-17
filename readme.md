@@ -16,4 +16,4 @@ To open the `tinyshell` executable:
 
 To review the code documentation:
 
-* Open the file `html\files.html` in your web browser.
+* Open "refman.pdf"
